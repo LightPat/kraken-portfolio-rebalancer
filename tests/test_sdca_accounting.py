@@ -37,18 +37,20 @@ class CapitalSplitTests(unittest.TestCase):
                 "rebalancer.update_current_allocations_in_sheet"
             ) as update_allocations,
             patch("rebalancer.fetch_portfolio", return_value=portfolio),
-            patch("rebalancer.get_target_allocations", return_value={}),
             patch("rebalancer.fetch_margin_positions", return_value=[]),
-            patch("rebalancer.get_desired_cash_reserve", return_value=100.0),
-            patch("rebalancer.get_rsps_allocation_pct", return_value=0.7),
-            patch("rebalancer.get_sdca_cash_on_kraken", return_value=50.0),
             patch(
-                "rebalancer.get_sdca_sheet_values",
+                "rebalancer.get_rebalance_plan_sheet_inputs",
                 return_value={
-                    "cash_usd": 200.0,
-                    "change_pct": 0.1,
-                    "kraken_btc": 0.0,
-                    "cold_btc": 0.0,
+                    "targets": {},
+                    "desired_reserve": 100.0,
+                    "rsps_allocation_pct": 0.7,
+                    "sdca_values": {
+                        "cash_usd": 200.0,
+                        "change_pct": 0.1,
+                        "kraken_btc": 0.0,
+                        "cold_btc": 0.0,
+                    },
+                    "sdca_cash_on_kraken": 50.0,
                 },
             ),
         ):
@@ -72,18 +74,20 @@ class CapitalSplitTests(unittest.TestCase):
             patch("rebalancer.get_kraken_exchange"),
             patch("rebalancer.update_current_allocations_in_sheet"),
             patch("rebalancer.fetch_portfolio", return_value=portfolio),
-            patch("rebalancer.get_target_allocations", return_value={}),
             patch("rebalancer.fetch_margin_positions", return_value=[]),
-            patch("rebalancer.get_desired_cash_reserve", return_value=100.0),
-            patch("rebalancer.get_rsps_allocation_pct", return_value=0.7),
-            patch("rebalancer.get_sdca_cash_on_kraken", return_value=14_160.0),
             patch(
-                "rebalancer.get_sdca_sheet_values",
+                "rebalancer.get_rebalance_plan_sheet_inputs",
                 return_value={
-                    "cash_usd": 0.0,
-                    "change_pct": 0.0,
-                    "kraken_btc": 0.0,
-                    "cold_btc": 0.0,
+                    "targets": {},
+                    "desired_reserve": 100.0,
+                    "rsps_allocation_pct": 0.7,
+                    "sdca_values": {
+                        "cash_usd": 0.0,
+                        "change_pct": 0.0,
+                        "kraken_btc": 0.0,
+                        "cold_btc": 0.0,
+                    },
+                    "sdca_cash_on_kraken": 14_160.0,
                 },
             ),
         ):
@@ -91,6 +95,55 @@ class CapitalSplitTests(unittest.TestCase):
 
         self.assertEqual(plan["current_stables_total"], 36_710.0)
         self.assertEqual(plan["investable_value"], 35_740.0)
+
+    def test_rebalance_plan_batch_prices_needed_assets_and_skips_idle_zero_targets(self):
+        portfolio = (
+            {"ETH": 200.0},
+            {},
+            {},
+            {},
+            1_000.0,
+            {"USD": 800.0, "USDC": 0.0, "USDG": 0.0},
+        )
+        with (
+            patch("rebalancer.update_current_allocations_in_sheet"),
+            patch("rebalancer.fetch_portfolio", return_value=portfolio),
+            patch("rebalancer.fetch_margin_positions", return_value=[]),
+            patch(
+                "rebalancer.get_rebalance_plan_sheet_inputs",
+                return_value={
+                    "targets": {
+                        "ETH": {"pct": 0.5, "direction": "Long"},
+                        "SOL": {"pct": 0.5, "direction": "Long"},
+                        "ADA": {"pct": 0.0, "direction": "Long"},
+                    },
+                    "desired_reserve": 0.0,
+                    "rsps_allocation_pct": 1.0,
+                    "sdca_values": {
+                        "cash_usd": 0.0,
+                        "change_pct": 0.0,
+                        "kraken_btc": 0.0,
+                        "cold_btc": 0.0,
+                    },
+                    "sdca_cash_on_kraken": 0.0,
+                },
+            ),
+            patch(
+                "rebalancer.get_best_trading_symbol",
+                side_effect=lambda asset: f"{asset}/USD",
+            ),
+            patch("rebalancer.get_cached_ticker_prices", return_value={}),
+            patch(
+                "rebalancer.fetch_tickers_batch",
+                return_value={"ETH/USD": 100.0, "SOL/USD": 50.0},
+            ) as fetch_tickers,
+        ):
+            plan = rebalancer.generate_rebalance_plan()
+
+        fetch_tickers.assert_called_once_with(["ETH/USD", "SOL/USD"])
+        planned_assets = {trade["asset"] for trade in plan["plan"]}
+        self.assertEqual(planned_assets, {"ETH", "SOL"})
+        self.assertNotIn("ADA", planned_assets)
 
 
 class SdcaCashAccountingTests(unittest.TestCase):
@@ -455,6 +508,7 @@ class SdcaCashAccountingTests(unittest.TestCase):
             patch("rebalancer.get_safe_post_only_price", return_value=100.0),
             patch("rebalancer.create_post_only_limit_order", return_value=order),
             patch("rebalancer.fetch_order", return_value=order),
+            patch("rebalancer.get_open_orders", return_value=[]),
             patch("rebalancer.update_current_allocations_in_sheet") as update_allocations,
             patch(
                 "rebalancer.update_sdca_cash_after_fill",

@@ -6,10 +6,7 @@ import httpx
 from pathlib import Path
 from typing import List, Dict, Any
 from sheets import (
-    get_target_allocations,
-    get_desired_cash_reserve,
-    get_rsps_allocation_pct,
-    get_sdca_cash_on_kraken,
+    get_rebalance_plan_sheet_inputs,
     get_sdca_sheet_values,
     update_current_allocations_in_sheet,
     update_sdca_cash_after_fill,
@@ -18,6 +15,8 @@ from sheets import (
 from kraken import (
     fetch_portfolio,
     fetch_margin_positions,
+    fetch_tickers_batch,
+    get_cached_ticker_prices,
     get_kraken_exchange,
     get_open_orders,
     cancel_order,
@@ -25,6 +24,7 @@ from kraken import (
     create_market_order,
     create_post_only_limit_order,
     get_safe_post_only_price,
+    invalidate_kraken_snapshot,
     is_stable_coin,
     get_best_trading_symbol,
     validate_quote_balances,
@@ -145,9 +145,10 @@ def generate_rebalance_plan(
     progress: TelegramProgressReporter | None = None,
 ) -> Dict[str, Any]:
     report_progress(progress, "Refreshing allocations…")
+    invalidate_kraken_snapshot()
     update_current_allocations_in_sheet()
     report_progress(progress, "Allocations refreshed; building RSPS plan…")
-    exchange = get_kraken_exchange()
+    plan_started_at = time.monotonic()
     (
         spot_value_by_asset,
         short_notional_by_asset,
@@ -156,12 +157,13 @@ def generate_rebalance_plan(
         total_value,
         stable_breakdown,
     ) = fetch_portfolio()
-    targets = get_target_allocations()
+    sheet_inputs = get_rebalance_plan_sheet_inputs()
+    targets = sheet_inputs["targets"]
     margin_positions = fetch_margin_positions()
-    desired_reserve = get_desired_cash_reserve()
-    rsps_allocation_pct = get_rsps_allocation_pct()
-    sdca_values = get_sdca_sheet_values()
-    sdca_cash_on_kraken = get_sdca_cash_on_kraken()
+    desired_reserve = sheet_inputs["desired_reserve"]
+    rsps_allocation_pct = sheet_inputs["rsps_allocation_pct"]
+    sdca_values = sheet_inputs["sdca_values"]
+    sdca_cash_on_kraken = sheet_inputs["sdca_cash_on_kraken"]
     if sdca_values["kraken_btc"] > 0:
         btc_price = get_btc_usd_price()
         spot_value_by_asset = dict(spot_value_by_asset)
@@ -182,6 +184,33 @@ def generate_rebalance_plan(
     positions_by_asset: Dict[str, List[Dict]] = {}
     for position in margin_positions:
         positions_by_asset.setdefault(position["asset"], []).append(position)
+
+    symbols_by_asset: Dict[str, str] = {}
+    symbols_to_price: List[str] = []
+    for asset, target in targets.items():
+        if is_stable_coin(asset):
+            continue
+        has_open_position = (
+            spot_value_by_asset.get(asset, 0.0) > 0
+            or short_notional_by_asset.get(asset, 0.0) > 0
+            or long_margin_notional_by_asset.get(asset, 0.0) > 0
+            or bool(positions_by_asset.get(asset))
+        )
+        if target["pct"] == 0 and not has_open_position:
+            continue
+        try:
+            symbol = get_best_trading_symbol(asset)
+        except Exception as e:
+            print(f"❌ Could not create trade for {asset}: {e}")
+            continue
+        symbols_by_asset[asset] = symbol
+        symbols_to_price.append(symbol)
+    prices = dict(get_cached_ticker_prices())
+    missing_symbols = [
+        symbol for symbol in dict.fromkeys(symbols_to_price) if symbol not in prices
+    ]
+    if missing_symbols:
+        prices.update(fetch_tickers_batch(missing_symbols))
 
     def append_trade(
         asset: str,
@@ -229,9 +258,10 @@ def generate_rebalance_plan(
             continue
 
         try:
-            symbol = get_best_trading_symbol(asset)
-            ticker = exchange.fetch_ticker(symbol)
-            price = ticker.get("last") or ticker.get("close")
+            symbol = symbols_by_asset.get(asset)
+            if symbol is None:
+                continue
+            price = prices.get(symbol)
             if not price or price <= 0:
                 raise ValueError(f"No valid price available for {symbol}")
 
@@ -368,6 +398,9 @@ def generate_rebalance_plan(
 
     plan = closing_plan + affordable_openings
     current_stables_total = sum(stable_breakdown.values())
+    print(
+        f"⏱️ Rebalance plan built in {time.monotonic() - plan_started_at:.2f}s"
+    )
     return {
         "total_value_usd": total_value,
         "desired_reserve": desired_reserve,
@@ -407,6 +440,7 @@ def generate_sdca_plan(
     progress: TelegramProgressReporter | None = None,
 ) -> Dict:
     report_progress(progress, "Refreshing allocations for the SDCA plan…")
+    invalidate_kraken_snapshot()
     update_current_allocations_in_sheet()
     report_progress(progress, "Allocations refreshed; building SDCA plan…")
     sdca = get_sdca_sheet_values()
@@ -434,8 +468,10 @@ def generate_sdca_plan(
     symbol = get_best_trading_symbol("BTC")
     if _quote_currency(symbol) != "USD":
         raise ValueError(f"SDCA requires a BTC/USD market; selected {symbol}")
-    ticker = exchange.fetch_ticker(symbol)
-    price = ticker.get("last") or ticker.get("close")
+    price = get_cached_ticker_prices().get(symbol)
+    if not price or price <= 0:
+        ticker = exchange.fetch_ticker(symbol)
+        price = ticker.get("last") or ticker.get("close")
     if not price or price <= 0:
         raise ValueError(f"No valid price available for {symbol}")
 
@@ -574,6 +610,7 @@ def execute_sdca_trade(
                 "to Kraken to complete the intended sale."
             )
         report_progress(progress, "Updating sheet after SDCA dry-run…")
+        invalidate_kraken_snapshot()
         update_current_allocations_in_sheet()
         return {"results": results, "plan": plan, "dry_run": True}
 
@@ -598,6 +635,7 @@ def execute_sdca_trade(
                 "to Kraken before selling."
             )
             report_progress(progress, "Updating sheet…")
+            invalidate_kraken_snapshot()
             update_current_allocations_in_sheet()
             return {"results": results, "plan": plan, "dry_run": False}
 
@@ -672,6 +710,7 @@ def execute_sdca_trade(
     report_progress(progress, f"{trade_label} — filled.")
     report_progress(progress, "Updating sheet…")
     updated_cash = update_sdca_cash_after_fill(action, actual_quote_amount)
+    invalidate_kraken_snapshot()
     update_current_allocations_in_sheet(
         sdca_btc_adjustment=btc_delta, force_cold_balance_refresh=True
     )

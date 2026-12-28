@@ -78,6 +78,9 @@ class BitnomialMarketTests(unittest.TestCase):
 
 
 class QuoteCurrencyTests(unittest.TestCase):
+    def setUp(self):
+        kraken.invalidate_kraken_snapshot()
+
     def test_extracts_base_quote_currency_from_margin_symbol(self):
         self.assertEqual(kraken._quote_currency("ETH/USD:BTNL"), "USD")
 

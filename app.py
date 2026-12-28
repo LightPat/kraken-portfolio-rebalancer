@@ -19,7 +19,7 @@ from sheets import (
     update_current_allocations_in_sheet,
     update_sdca_change_in_sheet,
 )
-from kraken import cancel_open_orders
+from kraken import cancel_open_orders, invalidate_kraken_snapshot
 
 API_KEY_NAME = "X-API-Key"
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
@@ -76,6 +76,7 @@ async def health():
 
 @app.post("/updateCurrentAllocations", dependencies=[Depends(get_api_key)])
 async def update_current_allocations():
+    invalidate_kraken_snapshot()
     return update_current_allocations_in_sheet()
 
 
@@ -130,6 +131,7 @@ async def execute_rebalance(data: ExecuteProgressRequest = ExecuteProgressReques
                     }
             finally:
                 report_progress(progress, "Updating sheet…")
+                invalidate_kraken_snapshot()
                 update_current_allocations_in_sheet()
                 report_progress(progress, "Sheet updated.")
 

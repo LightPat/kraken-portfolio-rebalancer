@@ -11,6 +11,7 @@ STABLE_COINS: Set[str] = {"USD", "USDC", "USDG"}
 STABLE_COIN_ORDER = ("USD", "USDC", "USDG")
 
 _exchange = None
+_kraken_snapshot = None
 
 
 @dataclass
@@ -130,12 +131,41 @@ def get_best_trading_symbol(asset: str) -> str:
     raise ValueError(f"No active trading pair found for {asset} against any stablecoin")
 
 
+def invalidate_kraken_snapshot() -> None:
+    """Drop the in-memory Kraken snapshot so the next read is fresh."""
+    global _kraken_snapshot
+    _kraken_snapshot = None
+
+
+def get_cached_ticker_prices() -> Dict[str, float]:
+    """Return ticker prices from the current command snapshot, if one exists."""
+    if _kraken_snapshot is None:
+        return {}
+    return dict(_kraken_snapshot["prices"])
+
+
+def _extract_ticker_prices(tickers: Dict) -> Dict[str, float]:
+    prices: Dict[str, float] = {}
+    for symbol, ticker in tickers.items():
+        price = ticker.get("last") or ticker.get("close")
+        if price is not None:
+            prices[symbol] = float(price)
+    return prices
+
+
+def _fetch_tickers_batch_once(exchange, symbols: List[str]) -> Dict[str, float]:
+    return _extract_ticker_prices(exchange.fetch_tickers(symbols))
+
+
 def get_btc_usd_price() -> float:
     """Return Kraken's current BTC/USD price."""
-    exchange = get_kraken_exchange()
     symbol = get_best_trading_symbol("BTC")
     if _quote_currency(symbol) != "USD":
         raise ValueError(f"Kraken does not have a BTC/USD market; selected {symbol}")
+    cached_price = get_cached_ticker_prices().get(symbol)
+    if cached_price is not None and float(cached_price) > 0:
+        return float(cached_price)
+    exchange = get_kraken_exchange()
     ticker = exchange.fetch_ticker(symbol)
     price = ticker.get("last") or ticker.get("close")
     if price is None or float(price) <= 0:
@@ -145,12 +175,16 @@ def get_btc_usd_price() -> float:
 
 def get_kraken_btc_balance() -> float:
     """Return the total BTC balance held on Kraken, including locked funds."""
-    balance = get_kraken_exchange().fetch_balance()
-    total = balance.get("total") or {}
+    if _kraken_snapshot is not None:
+        total = _kraken_snapshot["total"]
+        free = _kraken_snapshot["free"]
+    else:
+        balance = get_kraken_exchange().fetch_balance()
+        total = balance.get("total") or {}
+        free = balance.get("free") or {}
     if "BTC" in total and total["BTC"] is not None:
         amount = float(total["BTC"])
     else:
-        free = balance.get("free") or {}
         amount = float(free.get("BTC") or 0.0)
     if amount < 0:
         raise ValueError(f"Kraken returned a negative BTC balance: {amount}")
@@ -159,31 +193,106 @@ def get_kraken_btc_balance() -> float:
 
 def fetch_tickers_batch(symbols: List[str]) -> Dict[str, float]:
     """Fetch multiple tickers in one API call. Returns {symbol: last_price}."""
-    if not symbols:
+    unique_symbols = list(dict.fromkeys(symbols))
+    if not unique_symbols:
         return {}
+
+    cached_prices = get_cached_ticker_prices()
+    prices = {
+        symbol: cached_prices[symbol]
+        for symbol in unique_symbols
+        if symbol in cached_prices
+    }
+    missing_symbols = [symbol for symbol in unique_symbols if symbol not in prices]
+    if not missing_symbols:
+        return prices
+
     exchange = get_kraken_exchange()
-    prices = {}
     try:
-        tickers = exchange.fetch_tickers(symbols)
-        for symbol, ticker in tickers.items():
-            price = ticker.get("last") or ticker.get("close")
-            if price is not None:
-                prices[symbol] = price
+        prices.update(_fetch_tickers_batch_once(exchange, missing_symbols))
     except Exception as e:
-        print(f"⚠️ Batch ticker fetch failed: {e}. Falling back to individual fetches.")
-        # Fallback
-        for symbol in symbols:
+        print(f"⚠️ Batch ticker fetch failed: {e}. Retrying batch once.")
+        try:
+            prices.update(_fetch_tickers_batch_once(exchange, missing_symbols))
+        except Exception as retry_error:
+            print(f"⚠️ Batch ticker retry failed: {retry_error}.")
+
+    missing_symbols = [symbol for symbol in unique_symbols if symbol not in prices]
+    if missing_symbols:
+        print(
+            f"⚠️ Fetching {len(missing_symbols)} missing ticker(s) individually."
+        )
+        for symbol in missing_symbols:
             try:
                 ticker = exchange.fetch_ticker(symbol)
                 price = ticker.get("last") or ticker.get("close")
                 if price is not None:
-                    prices[symbol] = price
+                    prices[symbol] = float(price)
             except Exception:
                 pass
     return prices
 
 
-def fetch_portfolio() -> Tuple[
+def _ensure_kraken_snapshot() -> Dict:
+    """Fetch balances, positions, and tickers once for the current command."""
+    global _kraken_snapshot
+    if _kraken_snapshot is None:
+        _kraken_snapshot = _build_kraken_snapshot()
+    return _kraken_snapshot
+
+
+def _build_kraken_snapshot() -> Dict:
+    """Take one Kraken snapshot: balance, margin positions, and batch tickers."""
+    started_at = time.monotonic()
+    exchange = get_kraken_exchange()
+    balance = exchange.fetch_balance()
+    free_balances = balance.get("free") or {}
+    total_balances = balance.get("total") or {}
+    raw_positions = _fetch_raw_margin_positions()
+
+    needed_symbols = []
+    asset_to_symbol = {}
+    for currency, amount in free_balances.items():
+        if amount and amount > 0 and not is_stable_coin(str(currency).upper()):
+            try:
+                symbol = get_best_trading_symbol(str(currency).upper())
+                needed_symbols.append(symbol)
+                asset_to_symbol[str(currency).upper()] = symbol
+            except Exception as e:
+                print(f"⚠️ Skipping {currency} - no trading pair found: {e}")
+
+    for position in raw_positions:
+        symbol = position.get("symbol")
+        if symbol:
+            needed_symbols.append(symbol)
+
+    try:
+        needed_symbols.append(get_best_trading_symbol("BTC"))
+    except Exception as e:
+        print(f"⚠️ BTC trading pair unavailable for snapshot pricing: {e}")
+
+    prices = fetch_tickers_batch(needed_symbols)
+    positions = _normalize_margin_positions(raw_positions, prices)
+    portfolio = _portfolio_from_snapshot_parts(
+        free_balances, asset_to_symbol, prices, positions
+    )
+    print(f"⏱️ Kraken snapshot completed in {time.monotonic() - started_at:.2f}s")
+    return {
+        "free": free_balances,
+        "total": total_balances,
+        "prices": prices,
+        "positions": positions,
+        "portfolio": portfolio,
+        "asset_to_symbol": asset_to_symbol,
+    }
+
+
+def _portfolio_from_snapshot_parts(
+    balance: Dict,
+    asset_to_symbol: Dict[str, str],
+    prices: Dict[str, float],
+    positions: List[Dict],
+) -> Tuple[
     Dict[str, float],
     Dict[str, float],
     Dict[str, float],
@@ -191,39 +300,19 @@ def fetch_portfolio() -> Tuple[
     float,
     Dict[str, float],
 ]:
-    """Return spot and margin values, account equity, and free stable balances."""
-    exchange = get_kraken_exchange()
-    balance = exchange.fetch_balance()["free"]
-
-    # Collect symbols needed for valuation
-    needed_symbols = []
-    asset_to_symbol = {}
-    for currency, amount in balance.items():
-        if amount > 0 and not is_stable_coin(currency.upper()):
-            try:
-                symbol = get_best_trading_symbol(currency.upper())
-                needed_symbols.append(symbol)
-                asset_to_symbol[currency.upper()] = symbol
-            except Exception as e:
-                print(f"⚠️ Skipping {currency} - no trading pair found: {e}")
-
-    # This is the dictionary of ASSET PAIR: PRICE
-    # For example: 'BNB/USD': 652.02
-    prices = fetch_tickers_batch(needed_symbols)
-
     spot_value_by_asset: Dict[str, float] = {}
     stable_breakdown: Dict[str, float] = {s: 0.0 for s in STABLE_COINS}
     total_equity = 0.0
 
     for currency, amount in balance.items():
-        if amount <= 0:
+        if not amount or amount <= 0:
             continue
-        currency = currency.upper()
+        currency = str(currency).upper()
 
         if is_stable_coin(currency):
             stable_breakdown[currency] = amount
             total_equity += amount
-        else:  # Non-stable asset
+        else:
             symbol = asset_to_symbol.get(currency)
             if not symbol:
                 continue
@@ -234,7 +323,6 @@ def fetch_portfolio() -> Tuple[
             spot_value_by_asset[currency] = value
             total_equity += value
 
-    positions = fetch_margin_positions()
     short_notional_by_asset: Dict[str, float] = {}
     short_used_margin_by_asset: Dict[str, float] = {}
     long_margin_notional_by_asset: Dict[str, float] = {}
@@ -265,8 +353,20 @@ def fetch_portfolio() -> Tuple[
     )
 
 
-def fetch_margin_positions() -> List[Dict]:
-    """Return open Kraken spot-margin positions in normalized USD terms."""
+def fetch_portfolio() -> Tuple[
+    Dict[str, float],
+    Dict[str, float],
+    Dict[str, float],
+    Dict[str, float],
+    float,
+    Dict[str, float],
+]:
+    """Return spot and margin values, account equity, and free stable balances."""
+    return _ensure_kraken_snapshot()["portfolio"]
+
+
+def _fetch_raw_margin_positions() -> List[Dict]:
+    """Fetch open Kraken spot-margin positions without pricing them."""
     exchange = get_kraken_exchange()
     try:
         positions = exchange.fetch_positions()
@@ -315,9 +415,14 @@ def fetch_margin_positions() -> List[Dict]:
             "Failed to fetch Kraken spot-margin positions. Confirm the API key has "
             f"the required account permissions and margin trading is enabled: {e}"
         ) from e
+    return positions
 
+
+def _normalize_margin_positions(
+    positions: List[Dict], prices: Dict[str, float]
+) -> List[Dict]:
+    """Convert raw margin positions into USD-priced position details."""
     position_details = []
-    symbols = []
     for position in positions:
         info = position.get("info") or {}
         size_base = float(position.get("contracts") or info.get("vol") or 0.0)
@@ -343,6 +448,23 @@ def fetch_margin_positions() -> List[Dict]:
             raise RuntimeError(
                 f"Kraken did not return used margin for open position {symbol}"
             )
+        price = prices.get(symbol)
+        if price is None or price <= 0:
+            raise RuntimeError(
+                f"Failed to fetch a valid price for open margin position {symbol}"
+            )
+        unrealized_pnl = float(
+            position.get("unrealizedPnl")
+            if position.get("unrealizedPnl") is not None
+            else info.get("net") or 0.0
+        )
+        if entry_price <= 0:
+            raise RuntimeError(
+                f"Kraken did not return an entry price for margin position {symbol}"
+            )
+        if unrealized_pnl == 0.0:
+            sign = 1 if side == "long" else -1
+            unrealized_pnl = sign * (price - entry_price) * size_base
         position_details.append(
             {
                 "asset": symbol.split("/")[0].upper(),
@@ -351,38 +473,17 @@ def fetch_margin_positions() -> List[Dict]:
                 "size_base": size_base,
                 "entry_price": entry_price,
                 "used_margin_usd": used_margin,
-                "unrealized_pnl_usd": float(
-                    position.get("unrealizedPnl")
-                    if position.get("unrealizedPnl") is not None
-                    else info.get("net") or 0.0
-                ),
+                "unrealized_pnl_usd": unrealized_pnl,
+                "mark_price": price,
+                "notional_usd": size_base * price,
             }
         )
-        symbols.append(symbol)
-
-    prices = fetch_tickers_batch(list(dict.fromkeys(symbols)))
-    for position in position_details:
-        price = prices.get(position["symbol"])
-        if price is None or price <= 0:
-            raise RuntimeError(
-                f"Failed to fetch a valid price for open margin position "
-                f"{position['symbol']}"
-            )
-        position["mark_price"] = price
-        position["notional_usd"] = position["size_base"] * price
-        if position["entry_price"] <= 0:
-            raise RuntimeError(
-                f"Kraken did not return an entry price for margin position "
-                f"{position['symbol']}"
-            )
-        if position["unrealized_pnl_usd"] == 0.0:
-            sign = 1 if position["side"] == "long" else -1
-            position["unrealized_pnl_usd"] = (
-                sign
-                * (position["mark_price"] - position["entry_price"])
-                * position["size_base"]
-            )
     return position_details
+
+
+def fetch_margin_positions() -> List[Dict]:
+    """Return open Kraken spot-margin positions in normalized USD terms."""
+    return list(_ensure_kraken_snapshot()["positions"])
 
 
 def get_open_orders(symbols: List[str] | None = None) -> List[Dict]:
@@ -542,9 +643,11 @@ def create_post_only_limit_order(
 
 def get_free_balance(currency: str) -> float:
     """Quick free balance lookup (used during execution)."""
-    exchange = get_kraken_exchange()
-    balance = exchange.fetch_balance()["free"]
-    return balance.get(currency.upper(), 0.0)
+    if _kraken_snapshot is not None:
+        free_balances = _kraken_snapshot["free"]
+    else:
+        free_balances = get_kraken_exchange().fetch_balance()["free"]
+    return float(free_balances.get(currency.upper(), 0.0) or 0.0)
 
 
 def get_order_remaining(order: Dict) -> float:
@@ -585,8 +688,10 @@ def validate_quote_balances(
 ) -> QuoteBalanceCheck:
     """Check quote funding against the combined USD, USDC, and USDG pool."""
     warnings = []
-    exchange = get_kraken_exchange()
-    balance = exchange.fetch_balance()["free"]
+    if _kraken_snapshot is not None:
+        balance = _kraken_snapshot["free"]
+    else:
+        balance = get_kraken_exchange().fetch_balance()["free"]
     projected = {
         stable: float(balance.get(stable, 0.0) or 0.0)
         for stable in STABLE_COIN_ORDER
