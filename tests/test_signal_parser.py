@@ -76,13 +76,21 @@ class ParseSignalUpdateTests(unittest.TestCase):
 - No overlap
 """
         targets = parse_signal_update(text)
-        self.assertEqual(set(targets), {"BTC", "WTI OIL", "BRENT OIL"})
+        self.assertEqual(set(targets), {"BTC", "WTIC", "BRENT OIL"})
         self.assertEqual(targets["BTC"][1], "Long")
         self.assertAlmostEqual(targets["BTC"][0], 0.1)
-        for asset in ("WTI OIL", "BRENT OIL"):
-            with self.subTest(asset=asset):
-                self.assertEqual(targets[asset][1], "Short")
-                self.assertAlmostEqual(targets[asset][0], 0.026)
+        self.assertEqual(targets["WTIC"][1], "Short")
+        self.assertAlmostEqual(targets["WTIC"][0], 0.026)
+        self.assertEqual(targets["BRENT OIL"][1], "Short")
+        self.assertAlmostEqual(targets["BRENT OIL"][0], 0.026)
+
+    def test_wti_signal_names_are_rewritten_to_wtic(self):
+        for name in ("WTI", "WTI OIL", "WTIOIL", "WTIC"):
+            with self.subTest(name=name):
+                targets = parse_signal_update(f"- 2.6% {name} SHORT")
+                self.assertEqual(set(targets), {"WTIC"})
+                self.assertAlmostEqual(targets["WTIC"][0], 0.026)
+                self.assertEqual(targets["WTIC"][1], "Short")
 
 
 class ParseSDCASignalUpdateTests(unittest.TestCase):

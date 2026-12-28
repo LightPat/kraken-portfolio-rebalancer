@@ -596,6 +596,9 @@ def parse_signal_update(text: str) -> Dict[str, Tuple[float, str]]:
             asset = " ".join(asset_words)
             if asset == "CASH":
                 continue
+            asset = {"WTI": "WTIC", "WTI OIL": "WTIC", "WTIOIL": "WTIC"}.get(
+                asset, asset
+            )
             targets[asset] = (float(pct_str) / 100, direction)
     return targets
 
