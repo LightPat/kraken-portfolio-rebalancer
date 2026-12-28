@@ -10,6 +10,7 @@ kraken.py -> Kraken exchange wrapper (via ccxt)
 
 In the Signals sheet, set Column B by hand to `Long` or `Short`; Column C is a
 positive percentage of capital. Telegram signal updates still write `Long`.
+Signal updates rewrite `WTI`, `WTI OIL`, and `WTIOIL` to Kraken spot `WTIC`.
 Shorts use 2x spot margin (Kraken's minimum leverage): a 25% short reserves 25%
 of capital and opens twice that amount in notional. The Kraken API key must have
 margin trading permission. Shorts incur Kraken's opening fee plus the 4-hour
