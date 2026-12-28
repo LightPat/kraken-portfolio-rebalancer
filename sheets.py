@@ -537,49 +537,66 @@ def update_current_allocations_in_sheet(
 
 
 def parse_signal_update(text: str) -> Dict[str, Tuple[float, str]]:
-    """Parse RSPS and Short Module targets from a Portfolio Signal Update.
+    """Parse RSPS long/short targets from a Portfolio Signal Update.
 
-    Returns {ASSET: (target_pct_decimal, direction)}. Net Positions are
+    Returns {ASSET: (target_pct_decimal, direction)}. Net sections are
     intentionally ignored because they repeat the allocations in the modules.
     """
     section_pattern = re.compile(
-        r"(?im)^[^\r\n]*\b(RSPS Signal|Short Module|Net Positions):[^\r\n]*$"
+        r"(?im)^[^\r\n]*?\b(RSPS Long Signal|RSPS Short Signal|"
+        r"Net RSPS Signal|RSPS Signal|Short Module|Net Positions):[^\r\n]*$"
     )
     sections = list(section_pattern.finditer(text))
     if sections:
         signal_sections = []
         for index, section in enumerate(sections):
-            if section.group(1).lower() not in {"rsps signal", "short module"}:
+            section_name = section.group(1).lower()
+            if section_name not in {
+                "rsps long signal",
+                "rsps short signal",
+                "rsps signal",
+                "short module",
+            }:
                 continue
             section_end = (
                 sections[index + 1].start()
                 if index + 1 < len(sections)
                 else len(text)
             )
-            signal_sections.append(text[section.end() : section_end])
-        signal_text = "\n".join(signal_sections)
+            default_direction = (
+                "Short"
+                if section_name in {"rsps short signal", "short module"}
+                else "Long"
+            )
+            signal_sections.append(
+                (text[section.end() : section_end], default_direction)
+            )
     else:
         # Preserve support for older messages that omitted section headings.
-        signal_text = text
+        signal_sections = [(text, "Long")]
 
-    pattern = re.compile(
-        r"-\s*([\d.]+)%\s+([A-Z0-9]+)(?:\s+(LONG|SHORT|CASH))?\b",
-        re.IGNORECASE,
-    )
+    line_pattern = re.compile(r"^\s*-\s*([\d.]+)%\s+(.+?)\s*$")
+    asset_pattern = re.compile(r"^([A-Z0-9]+(?:\s+[A-Z0-9]+)*)")
     targets: Dict[str, Tuple[float, str]] = {}
-    for line in signal_text.splitlines():
-        line = line.replace("*", "")
-        match = pattern.search(line)
-        if not match:
-            continue
-        pct_str, asset, direction = match.groups()
-        asset = asset.strip().upper()
-        if asset == "CASH":
-            continue
-        targets[asset] = (
-            float(pct_str) / 100,
-            (direction or "Long").capitalize(),
-        )
+    for signal_text, default_direction in signal_sections:
+        for line in signal_text.splitlines():
+            line = line.replace("*", "")
+            match = line_pattern.match(line)
+            if not match:
+                continue
+            pct_str, remainder = match.groups()
+            asset_match = asset_pattern.match(remainder.upper())
+            if not asset_match:
+                continue
+
+            asset_words = asset_match.group(1).split()
+            direction = default_direction
+            if asset_words[-1] in {"LONG", "SHORT"}:
+                direction = asset_words.pop().capitalize()
+            asset = " ".join(asset_words)
+            if asset == "CASH":
+                continue
+            targets[asset] = (float(pct_str) / 100, direction)
     return targets
 
 

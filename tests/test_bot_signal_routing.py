@@ -286,6 +286,42 @@ class SignalRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("both SDCA and Portfolio", message.reply_text.await_args.args[0])
         async_client.assert_not_called()
 
+    async def test_new_rsps_section_title_posts_even_without_net_section(self):
+        message = Mock()
+        message.text = (
+            "Portfolio Signal Update\n"
+            "RSPS Long Signal:\n- 10.0% BTC"
+        )
+        message.caption = None
+        status_message = Mock()
+        status_message.edit_text = AsyncMock()
+        message.reply_text = AsyncMock(return_value=status_message)
+        update = Mock()
+        update.effective_user.id = 1
+        update.message = message
+
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json.return_value = {"message": "Targets updated"}
+        client = Mock()
+        client.post = AsyncMock(return_value=response)
+        async_client = Mock()
+        async_client.__aenter__ = AsyncMock(return_value=client)
+        async_client.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch("bot.ALLOWED_USER_ID", 1),
+            patch("bot.REBALANCER_API_KEY", "test-key"),
+            patch("bot.httpx.AsyncClient", return_value=async_client),
+        ):
+            await bot.signal_update_handler(update, Mock())
+
+        client.post.assert_awaited_once_with(
+            "http://localhost/updateTargetsFromSignal",
+            json={"signal_text": message.text},
+            headers={"X-API-Key": "test-key"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
