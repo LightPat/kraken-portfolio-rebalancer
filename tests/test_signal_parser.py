@@ -59,6 +59,31 @@ class ParseSignalUpdateTests(unittest.TestCase):
             },
         )
 
+    def test_new_rsps_long_and_short_sections_parse_multiword_assets(self):
+        text = """
+⚡ **Portfolio Signal Update** ⚡
+
+📈 **RSPS Long Signal:** 📈
+- **10.0% BTC** 🟠
+- Gross long: **10.0%**
+
+📉 **RSPS Short Signal:** 📉
+- **2.6% WTI OIL** 🛢️
+- **2.6% BRENT OIL** 🛢️
+- Gross short: **5.1%**
+
+⚖️ **Net RSPS Signal:** ⚖️
+- No overlap
+"""
+        targets = parse_signal_update(text)
+        self.assertEqual(set(targets), {"BTC", "WTI OIL", "BRENT OIL"})
+        self.assertEqual(targets["BTC"][1], "Long")
+        self.assertAlmostEqual(targets["BTC"][0], 0.1)
+        for asset in ("WTI OIL", "BRENT OIL"):
+            with self.subTest(asset=asset):
+                self.assertEqual(targets[asset][1], "Short")
+                self.assertAlmostEqual(targets[asset][0], 0.026)
+
 
 class ParseSDCASignalUpdateTests(unittest.TestCase):
     def test_explicit_buy_signal_returns_positive_fraction(self):

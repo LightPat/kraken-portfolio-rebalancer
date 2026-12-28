@@ -452,7 +452,11 @@ async def signal_update_handler(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    if "RSPS Signal:" not in text:
+    if not re.search(
+        r"\bRSPS\s+(?:Signal|Long\s+Signal|Short\s+Signal)\s*:",
+        text,
+        re.IGNORECASE,
+    ):
         return  # not a signal message
 
     status_message = await update.message.reply_text(
