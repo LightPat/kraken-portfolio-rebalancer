@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 from sheets import (
     clear_btc_cold_balance_cache,
+    clear_signals_worksheet_cache,
     get_btc_cold_balance,
     get_sdca_cash_on_kraken,
     get_sdca_sheet_values,
@@ -13,13 +14,21 @@ from sheets import (
 )
 
 
+def _batched_updates(worksheet):
+    updates = {}
+    for call in worksheet.batch_update.call_args_list:
+        for item in call.args[0]:
+            updates[item["range"]] = item["values"]
+    return updates
+
+
 class UpdateCurrentAllocationsTests(unittest.TestCase):
+    def setUp(self):
+        clear_signals_worksheet_cache()
+
     def test_allocation_refresh_writes_raw_stable_balances(self):
         worksheet = Mock()
-        worksheet.get_values.side_effect = lambda cell_range: {
-            "A8:A": [["BTC"]],
-            "H8:H": [["USD"], ["USDG"]],
-        }[cell_range]
+        worksheet.batch_get.return_value = [[["BTC"]], [["USD"], ["USDG"]]]
         client = Mock()
         client.open_by_key.return_value.worksheet.return_value = worksheet
         portfolio = (
@@ -51,13 +60,13 @@ class UpdateCurrentAllocationsTests(unittest.TestCase):
         ):
             update_current_allocations_in_sheet()
 
-        worksheet.update.assert_any_call(
-            "I8:I9", [[179.0], [36_531.0]], value_input_option="RAW"
+        self.assertEqual(
+            _batched_updates(worksheet)["I8:I9"], [[179.0], [36_531.0]]
         )
 
     def test_writes_short_used_margin_as_positive_current_allocation(self):
         worksheet = Mock()
-        worksheet.get_values.return_value = [["BTC"]]
+        worksheet.batch_get.return_value = [[["BTC"]], []]
 
         client = Mock()
         client.open_by_key.return_value.worksheet.return_value = worksheet
@@ -90,14 +99,13 @@ class UpdateCurrentAllocationsTests(unittest.TestCase):
         ):
             update_current_allocations_in_sheet()
 
-        worksheet.update.assert_any_call("E8:E8", [[36.0]], value_input_option="RAW")
-        worksheet.update.assert_any_call("E5", [[0.0]], value_input_option="RAW")
+        updates = _batched_updates(worksheet)
+        self.assertEqual(updates["E8:E8"], [[36.0]])
+        self.assertEqual(updates["E5"], [[0.0]])
 
     def test_separates_sdca_btc_from_rsps_btc_and_refreshes_sdca_cells(self):
         worksheet = Mock()
-        worksheet.get_values.side_effect = lambda cell_range: (
-            [["BTC"]] if cell_range == "A8:A" else [["USD"]]
-        )
+        worksheet.batch_get.return_value = [[["BTC"]], [["USD"]]]
         client = Mock()
         client.open_by_key.return_value.worksheet.return_value = worksheet
         portfolio = (
@@ -129,20 +137,14 @@ class UpdateCurrentAllocationsTests(unittest.TestCase):
         ):
             update_current_allocations_in_sheet()
 
-        worksheet.update.assert_any_call("E5", [[0.45]], value_input_option="RAW")
-        worksheet.update.assert_any_call(
-            "E8:E8", [[22_500.0]], value_input_option="RAW"
-        )
-        worksheet.update.assert_any_call("I8:I8", [[500.0]], value_input_option="RAW")
+        updates = _batched_updates(worksheet)
+        self.assertEqual(updates["E5"], [[0.45]])
+        self.assertEqual(updates["E8:E8"], [[22_500.0]])
+        self.assertEqual(updates["I8:I8"], [[500.0]])
         get_cash.assert_not_called()
-        worksheet.batch_update.assert_called_once_with(
-            [
-                {"range": "Q7", "values": [[0.05]]},
-                {"range": "Q8", "values": [[0.25]]},
-                {"range": "Q10", "values": [[15_100.0]]},
-            ],
-            value_input_option="RAW",
-        )
+        self.assertEqual(updates["Q7"], [[0.05]])
+        self.assertEqual(updates["Q8"], [[0.25]])
+        self.assertEqual(updates["Q10"], [[15_100.0]])
 
 
 class SdcaSheetTests(unittest.TestCase):
@@ -200,31 +202,32 @@ class SdcaSheetTests(unittest.TestCase):
 
     def test_sdca_sheet_reader_accepts_signed_decimal_change(self):
         worksheet = Mock()
-        worksheet.acell.side_effect = lambda cell: Mock(
-            value={
-                "Q3": "125.50",
-                "Q4": "-0.25",
-                "Q7": "0.1",
-                "Q8": "0.2",
-            }[cell]
-        )
+        worksheet.get_values.return_value = [
+            ["125.50"],
+            ["-0.25"],
+            [],
+            [],
+            ["0.1"],
+            ["0.2"],
+        ]
 
         with patch("sheets._get_signals_worksheet", return_value=worksheet):
             values = get_sdca_sheet_values()
 
         self.assertEqual(values["change_pct"], -0.25)
         self.assertEqual(values["cash_usd"], 125.5)
+        worksheet.get_values.assert_called_once_with("Q3:Q8")
 
     def test_sdca_sheet_reader_converts_formatted_percentage_to_fraction(self):
         worksheet = Mock()
-        worksheet.acell.side_effect = lambda cell: Mock(
-            value={
-                "Q3": "125.50",
-                "Q4": "8.656%",
-                "Q7": "0.1",
-                "Q8": "0.2",
-            }[cell]
-        )
+        worksheet.get_values.return_value = [
+            ["125.50"],
+            ["8.656%"],
+            [],
+            [],
+            ["0.1"],
+            ["0.2"],
+        ]
 
         with patch("sheets._get_signals_worksheet", return_value=worksheet):
             values = get_sdca_sheet_values()
@@ -233,14 +236,14 @@ class SdcaSheetTests(unittest.TestCase):
 
     def test_sdca_sheet_reader_preserves_sign_on_formatted_percentage(self):
         worksheet = Mock()
-        worksheet.acell.side_effect = lambda cell: Mock(
-            value={
-                "Q3": "125.50",
-                "Q4": "-8.656%",
-                "Q7": "0.1",
-                "Q8": "0.2",
-            }[cell]
-        )
+        worksheet.get_values.return_value = [
+            ["125.50"],
+            ["-8.656%"],
+            [],
+            [],
+            ["0.1"],
+            ["0.2"],
+        ]
 
         with patch("sheets._get_signals_worksheet", return_value=worksheet):
             values = get_sdca_sheet_values()
@@ -268,9 +271,7 @@ class SdcaSheetTests(unittest.TestCase):
 
     def test_allocation_refresh_writes_raw_stables_without_reading_q6_or_q3(self):
         worksheet = Mock()
-        worksheet.get_values.side_effect = lambda cell_range: (
-            [["USD"]] if cell_range in {"A8:A", "H8:H"} else []
-        )
+        worksheet.batch_get.return_value = [[["USD"]], [["USD"]]]
         client = Mock()
         client.open_by_key.return_value.worksheet.return_value = worksheet
         portfolio = (
@@ -302,18 +303,12 @@ class SdcaSheetTests(unittest.TestCase):
         ):
             update_current_allocations_in_sheet()
 
-        worksheet.update.assert_any_call("E8:E8", [[0.0]], value_input_option="RAW")
-        worksheet.update.assert_any_call("I8:I8", [[400.0]], value_input_option="RAW")
+        updates = _batched_updates(worksheet)
+        self.assertEqual(updates["E8:E8"], [[0.0]])
+        self.assertEqual(updates["I8:I8"], [[400.0]])
         get_cash.assert_not_called()
-        for call in worksheet.update.call_args_list:
-            self.assertNotIn(call.args[0], {"Q3", "Q6"})
-        for batch in worksheet.batch_update.call_args_list:
-            self.assertNotIn(
-                "Q3", [item["range"] for item in batch.args[0]]
-            )
-            self.assertNotIn(
-                "Q6", [item["range"] for item in batch.args[0]]
-            )
+        self.assertNotIn("Q3", updates)
+        self.assertNotIn("Q6", updates)
 
     def test_change_update_writes_only_q4(self):
         worksheet = Mock()
@@ -402,7 +397,7 @@ class SdcaSheetTests(unittest.TestCase):
 
     def test_sdca_kraken_btc_is_capped_at_actual_kraken_total(self):
         worksheet = Mock()
-        worksheet.get_values.return_value = [["BTC"]]
+        worksheet.batch_get.return_value = [[["BTC"]], []]
         client = Mock()
         client.open_by_key.return_value.worksheet.return_value = worksheet
         portfolio = (
@@ -434,15 +429,11 @@ class SdcaSheetTests(unittest.TestCase):
         ):
             update_current_allocations_in_sheet()
 
-        worksheet.batch_update.assert_called_once_with(
-            [
-                {"range": "Q7", "values": [[0.5]]},
-                {"range": "Q8", "values": [[0.0]]},
-                {"range": "Q10", "values": [[25_000.0]]},
-            ],
-            value_input_option="RAW",
-        )
-        worksheet.update.assert_any_call("E5", [[0.0]], value_input_option="RAW")
+        updates = _batched_updates(worksheet)
+        self.assertEqual(updates["Q7"], [[0.5]])
+        self.assertEqual(updates["Q8"], [[0.0]])
+        self.assertEqual(updates["Q10"], [[25_000.0]])
+        self.assertEqual(updates["E5"], [[0.0]])
 
 
 if __name__ == "__main__":

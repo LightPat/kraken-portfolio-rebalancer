@@ -92,27 +92,8 @@ def _parse_target_percentage(val) -> float:
     return 0.0
 
 
-def get_target_allocations() -> dict[str, TargetAllocation]:
-    """Return {ASSET: {pct, direction}} from Google Sheet.
-
-    Expects rows like ['BTC', 'Long', '0.0%'] or ['ETH', 'Short', '25%']
-    starting from row 8 in "Signals" sheet.
-    - Column A: Asset
-    - Column B: Direction (Long or Short)
-    - Column C: Positive target percentage
-    Stops at the first empty row in Column A.
-    Percentages converted to decimal (0.0 - 1.0).
-    """
-    spreadsheet_id = os.getenv("GOOGLE_DOCS_SHEET_ID")
-    if not spreadsheet_id:
-        raise ValueError("GOOGLE_DOCS_SHEET_ID not set in .env")
-
-    gc = get_gspread_client()
-    worksheet = gc.open_by_key(spreadsheet_id).worksheet("Signals")
-
-    # Fetch only the needed columns starting at row 8 (one API call)
-    values = worksheet.get_values("A8:C")
-
+def _parse_target_allocation_rows(values) -> dict[str, TargetAllocation]:
+    """Parse Signals!A8:C rows into target allocations."""
     targets: dict[str, TargetAllocation] = {}
     for row_number, row in enumerate(values, start=8):
         if not row or len(row) == 0:
@@ -142,6 +123,20 @@ def get_target_allocations() -> dict[str, TargetAllocation]:
     return targets
 
 
+def get_target_allocations() -> dict[str, TargetAllocation]:
+    """Return {ASSET: {pct, direction}} from Google Sheet.
+
+    Expects rows like ['BTC', 'Long', '0.0%'] or ['ETH', 'Short', '25%']
+    starting from row 8 in "Signals" sheet.
+    - Column A: Asset
+    - Column B: Direction (Long or Short)
+    - Column C: Positive target percentage
+    Stops at the first empty row in Column A.
+    Percentages converted to decimal (0.0 - 1.0).
+    """
+    return _parse_target_allocation_rows(_get_signals_worksheet().get_values("A8:C"))
+
+
 def _parse_sheet_numeric_value(val, cell: str = "I3") -> float:
     """Parse a numeric value from a sheet cell, stripping currency formatting."""
     if val is None or val == "":
@@ -163,22 +158,32 @@ def get_desired_cash_reserve() -> float:
     The sheet cell I3 is expected to contain a numeric or currency-formatted value
     like '$860' or '860'.
     """
-    spreadsheet_id = os.getenv("GOOGLE_DOCS_SHEET_ID")
-    if not spreadsheet_id:
-        raise ValueError("GOOGLE_DOCS_SHEET_ID not set in .env")
-
-    gc = get_gspread_client()
-    worksheet = gc.open_by_key(spreadsheet_id).worksheet("Signals")
-    value = worksheet.acell("I3").value
+    value = _get_signals_worksheet().acell("I3").value
     return _parse_sheet_numeric_value(value)
 
 
+_signals_worksheet = None
+
+
+def clear_signals_worksheet_cache() -> None:
+    """Drop the cached Signals worksheet handle."""
+    global _signals_worksheet
+    _signals_worksheet = None
+
+
 def _get_signals_worksheet():
+    global _signals_worksheet
+    if _signals_worksheet is not None:
+        return _signals_worksheet
+
     spreadsheet_id = os.getenv("GOOGLE_DOCS_SHEET_ID")
     if not spreadsheet_id:
         raise ValueError("GOOGLE_DOCS_SHEET_ID not set in .env")
 
-    return get_gspread_client().open_by_key(spreadsheet_id).worksheet("Signals")
+    _signals_worksheet = (
+        get_gspread_client().open_by_key(spreadsheet_id).worksheet("Signals")
+    )
+    return _signals_worksheet
 
 
 def _parse_fraction_cell(value, cell: str) -> float:
@@ -214,11 +219,13 @@ def get_sdca_cash_on_kraken() -> float:
     return cash_on_kraken
 
 
-def get_sdca_sheet_values() -> dict[str, float]:
-    """Read SDCA's cash, signed daily change fraction, and tracked BTC balances."""
-    worksheet = _get_signals_worksheet()
-    cash = _parse_sheet_numeric_value(worksheet.acell("Q3").value, "Q3")
-    change_pct_value = worksheet.acell("Q4").value
+def _sheet_range_cell(rows, row_offset: int, cell: str):
+    if row_offset < len(rows) and rows[row_offset]:
+        return rows[row_offset][0]
+    return ""
+
+
+def _parse_sdca_change_pct(change_pct_value) -> float:
     change_pct_text = str(change_pct_value).strip()
     has_percent_sign = change_pct_text.endswith("%")
     try:
@@ -232,9 +239,15 @@ def get_sdca_sheet_values() -> dict[str, float]:
             f"Expected a signed decimal change or percentage in Q4, got: {change_pct_value!r}"
         ) from exc
     if not math.isfinite(change_pct):
-        raise ValueError(f"Expected a finite signed decimal change in Q4")
-    kraken_btc = _parse_sheet_numeric_value(worksheet.acell("Q7").value, "Q7")
-    cold_btc = _parse_sheet_numeric_value(worksheet.acell("Q8").value, "Q8")
+        raise ValueError("Expected a finite signed decimal change in Q4")
+    return change_pct
+
+
+def _parse_sdca_sheet_rows(rows) -> dict[str, float]:
+    cash = _parse_sheet_numeric_value(_sheet_range_cell(rows, 0, "Q3"), "Q3")
+    change_pct = _parse_sdca_change_pct(_sheet_range_cell(rows, 1, "Q4"))
+    kraken_btc = _parse_sheet_numeric_value(_sheet_range_cell(rows, 4, "Q7"), "Q7")
+    cold_btc = _parse_sheet_numeric_value(_sheet_range_cell(rows, 5, "Q8"), "Q8")
     if kraken_btc < 0 or cold_btc < 0:
         raise ValueError("SDCA BTC balances must not be negative")
     return {
@@ -242,6 +255,36 @@ def get_sdca_sheet_values() -> dict[str, float]:
         "change_pct": change_pct,
         "kraken_btc": kraken_btc,
         "cold_btc": cold_btc,
+    }
+
+
+def get_sdca_sheet_values() -> dict[str, float]:
+    """Read SDCA's cash, signed daily change fraction, and tracked BTC balances."""
+    return _parse_sdca_sheet_rows(_get_signals_worksheet().get_values("Q3:Q8"))
+
+
+def get_rebalance_plan_sheet_inputs() -> dict[str, Any]:
+    """Read all Signals inputs needed to build a rebalance plan in one batch."""
+    ranges = _get_signals_worksheet().batch_get(["A8:C", "I3", "N2", "Q3:Q8"])
+    target_rows = ranges[0] if len(ranges) > 0 else []
+    reserve_rows = ranges[1] if len(ranges) > 1 else []
+    rsps_rows = ranges[2] if len(ranges) > 2 else []
+    sdca_rows = ranges[3] if len(ranges) > 3 else []
+    cash_on_kraken = _parse_sheet_numeric_value(
+        _sheet_range_cell(sdca_rows, 3, "Q6"), "Q6"
+    )
+    if not math.isfinite(cash_on_kraken) or cash_on_kraken < 0:
+        raise ValueError("SDCA cash on Kraken in Q6 must be finite and non-negative")
+    return {
+        "targets": _parse_target_allocation_rows(target_rows),
+        "desired_reserve": _parse_sheet_numeric_value(
+            _sheet_range_cell(reserve_rows, 0, "I3"), "I3"
+        ),
+        "rsps_allocation_pct": _parse_fraction_cell(
+            _sheet_range_cell(rsps_rows, 0, "N2"), "N2"
+        ),
+        "sdca_values": _parse_sdca_sheet_rows(sdca_rows),
+        "sdca_cash_on_kraken": cash_on_kraken,
     }
 
 
@@ -425,10 +468,8 @@ def update_current_allocations_in_sheet(
     Stops at the first empty row in Column A (same logic as get_target_allocations).
     Uses the portfolio values returned by fetch_portfolio().
     """
-    spreadsheet_id = os.getenv("GOOGLE_DOCS_SHEET_ID")
-    if not spreadsheet_id:
-        raise ValueError("GOOGLE_DOCS_SHEET_ID not set in .env")
-
+    started_at = time.monotonic()
+    clear_signals_worksheet_cache()
     (
         spot_value_by_asset,
         _,
@@ -457,22 +498,9 @@ def update_current_allocations_in_sheet(
         rsps_btc * btc_price + short_used_margin_by_asset.get("BTC", 0.0)
     )
 
-    gc = get_gspread_client()
-    worksheet = gc.open_by_key(spreadsheet_id).worksheet("Signals")
-    worksheet.batch_update(
-        [
-            {"range": "Q7", "values": [[sdca_kraken_btc]]},
-            {"range": "Q8", "values": [[cold_btc]]},
-            {"range": "Q10", "values": [[sdca_equity]]},
-        ],
-        value_input_option="RAW",
-    )
-    worksheet.update("E5", [[rsps_btc]], value_input_option="RAW")
+    worksheet = _get_signals_worksheet()
+    asset_rows, stable_rows = worksheet.batch_get(["A8:A", "H8:H"])
 
-    # Read only Column A (assets)
-    asset_rows = worksheet.get_values("A8:A")
-
-    # Collect values for Column E (one contiguous range update)
     current_usd_values = []
     for row in asset_rows:
         if not row or not row[0]:
@@ -484,26 +512,7 @@ def update_current_allocations_in_sheet(
             [usd_value]
         )  # list-of-lists for gspread column update
 
-    results = []
-
-    if current_usd_values:
-        # Update the entire "Current" column in one batch
-        last_row = 7 + len(current_usd_values)
-        worksheet.update(
-            f"E8:E{last_row}",
-            current_usd_values,
-            value_input_option="RAW",  # keeps the value as a real number (not text)
-        )
-        results.append(
-            f"✅ Updated current USD values for {len(current_usd_values)} assets."
-        )
-    else:
-        results.append("⚠️ No assets found in the Signals sheet (starting at row 8).")
-
-    # Update stable asset values
-    stable_rows = worksheet.get_values("H8:H")
     current_stable_values = []
-
     for row in stable_rows:
         if not row or not row[0]:
             break  # stop at first empty asset row
@@ -514,13 +523,28 @@ def update_current_allocations_in_sheet(
             [usd_value]
         )  # list-of-lists for gspread column update
 
+    updates = [
+        {"range": "Q7", "values": [[sdca_kraken_btc]]},
+        {"range": "Q8", "values": [[cold_btc]]},
+        {"range": "Q10", "values": [[sdca_equity]]},
+        {"range": "E5", "values": [[rsps_btc]]},
+    ]
+    results = []
+    if current_usd_values:
+        last_row = 7 + len(current_usd_values)
+        updates.append(
+            {"range": f"E8:E{last_row}", "values": current_usd_values}
+        )
+        results.append(
+            f"✅ Updated current USD values for {len(current_usd_values)} assets."
+        )
+    else:
+        results.append("⚠️ No assets found in the Signals sheet (starting at row 8).")
+
     if current_stable_values:
-        # Update the entire "Value" column in one batch
         last_row = 7 + len(current_stable_values)
-        worksheet.update(
-            f"I8:I{last_row}",
-            current_stable_values,
-            value_input_option="RAW",  # keeps the value as a real number (not text)
+        updates.append(
+            {"range": f"I8:I{last_row}", "values": current_stable_values}
         )
         results.append(
             f"✅ Updated values for {len(current_stable_values)} stable assets."
@@ -530,9 +554,15 @@ def update_current_allocations_in_sheet(
             "⚠️ No stable assets found in the Signals sheet (starting at row 8)."
         )
 
+    worksheet.batch_update(updates, value_input_option="RAW")
+
     if current_usd_values and current_stable_values:
         results.append(f"💰 Total portfolio value: ${total_value:,.2f}")
 
+    print(
+        f"⏱️ Current allocation sheet update completed in "
+        f"{time.monotonic() - started_at:.2f}s"
+    )
     return {"results": results}
 
 
